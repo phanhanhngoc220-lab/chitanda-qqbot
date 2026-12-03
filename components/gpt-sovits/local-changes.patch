@@ -1,0 +1,338 @@
+diff --git a/GPT_SoVITS/TTS_infer_pack/TTS.py b/GPT_SoVITS/TTS_infer_pack/TTS.py
+index c353180..cd508b2 100644
+--- a/GPT_SoVITS/TTS_infer_pack/TTS.py
++++ b/GPT_SoVITS/TTS_infer_pack/TTS.py
+@@ -572,6 +572,16 @@ class TTS:
+         self.vits_model = vits_model
+         if self.configs.is_half and str(self.configs.device) != "cpu":
+             self.vits_model = self.vits_model.half()
++        if hasattr(self, "prompt_cache"):
++            self.prompt_cache.update(
++                {
++                    "ref_audio_path": None,
++                    "prompt_semantic": None,
++                    "refer_spec": [],
++                    "aux_ref_audio_paths": [],
++                    "timbre_cache": None,
++                }
++            )
+ 
+     def init_t2s_weights(self, weights_path: str):
+         print(f"Loading Text2Semantic weights from {weights_path}")
+@@ -744,11 +754,12 @@ class TTS:
+         else:
+             self.prompt_cache["refer_spec"][0] = spec_audio
+ 
+-    def _get_ref_spec(self, ref_audio_path):
++    def _get_ref_spec(self, ref_audio_path, update_raw: bool = True):
+         raw_audio, raw_sr = torchaudio.load(ref_audio_path)
+         raw_audio = raw_audio.to(self.configs.device).float()
+-        self.prompt_cache["raw_audio"] = raw_audio
+-        self.prompt_cache["raw_sr"] = raw_sr
++        if update_raw:
++            self.prompt_cache["raw_audio"] = raw_audio
++            self.prompt_cache["raw_sr"] = raw_sr
+ 
+         if raw_sr != self.configs.sampling_rate:
+             audio = raw_audio.to(self.configs.device)
+@@ -1024,6 +1035,10 @@ class TTS:
+         repetition_penalty = inputs.get("repetition_penalty", 1.35)
+         sample_steps = inputs.get("sample_steps", 32)
+         super_sampling = inputs.get("super_sampling", False)
++        aux_only_timbre = bool(inputs.get("aux_only_timbre", False))
++        timbre_ref_audio_path = inputs.get("timbre_ref_audio_path", None)
++        timbre_prompt_text = inputs.get("timbre_prompt_text", "")
++        timbre_prompt_lang = inputs.get("timbre_prompt_lang", None)
+ 
+         if parallel_infer:
+             print(i18n("并行推理模式已开启"))
+@@ -1089,7 +1104,51 @@ class TTS:
+                 if not os.path.exists(path):
+                     print(i18n("音频文件不存在，跳过："), path)
+                     continue
+-                self.prompt_cache["refer_spec"].append(self._get_ref_spec(path))
++                self.prompt_cache["refer_spec"].append(self._get_ref_spec(path, update_raw=False))
++
++        timbre_prompt = None
++        if self.configs.use_vocoder and timbre_ref_audio_path not in [None, ""]:
++            if not os.path.exists(timbre_ref_audio_path):
++                raise ValueError(f"{timbre_ref_audio_path} not exists")
++            t_text = (timbre_prompt_text or "").strip("\n")
++            t_lang = (timbre_prompt_lang or prompt_lang).lower()
++            if t_text and t_text[-1] not in splits:
++                t_text += "。" if t_lang != "en" else "."
++            t_key = (timbre_ref_audio_path, t_text, t_lang)
++            cached_t = self.prompt_cache.get("timbre_cache")
++            if cached_t is None or cached_t.get("key") != t_key:
++                # Extract semantic tokens, spectrogram, raw_audio, and phones for decoupled v3/v4 timbre ref
++                zero_wav = np.zeros(
++                    int(self.configs.sampling_rate * 0.3),
++                    dtype=np.float16 if self.configs.is_half else np.float32,
++                )
++                with torch.no_grad():
++                    wav16k, _ = librosa.load(timbre_ref_audio_path, sr=16000)
++                    wav16k_t = torch.from_numpy(wav16k).to(self.configs.device)
++                    zero_t = torch.from_numpy(zero_wav).to(self.configs.device)
++                    if self.configs.is_half:
++                        wav16k_t = wav16k_t.half()
++                        zero_t = zero_t.half()
++                    wav16k_t = torch.cat([wav16k_t, zero_t])
++                    hubert_feat = self.cnhuhbert_model.model(wav16k_t.unsqueeze(0))["last_hidden_state"].transpose(1, 2)
++                    t_codes = self.vits_model.extract_latent(hubert_feat)
++                    t_semantic = t_codes[0, 0].to(self.configs.device)
++                t_raw, t_sr = torchaudio.load(timbre_ref_audio_path)
++                t_raw = t_raw.to(self.configs.device).float()
++                t_spec = self._get_ref_spec(timbre_ref_audio_path, update_raw=False)
++                t_phones, _, _ = self.text_preprocessor.segment_and_extract_feature_for_text(
++                    t_text, t_lang, self.configs.version
++                )
++                cached_t = {
++                    "key": t_key,
++                    "prompt_semantic": t_semantic,
++                    "phones": t_phones,
++                    "refer_spec": [t_spec],
++                    "raw_audio": t_raw,
++                    "raw_sr": t_sr,
++                }
++                self.prompt_cache["timbre_cache"] = cached_t
++            timbre_prompt = cached_t
+ 
+         if not no_prompt_text:
+             prompt_text = prompt_text.strip("\n")
+@@ -1211,9 +1270,12 @@ class TTS:
+                 t4 = time.perf_counter()
+                 t_34 += t4 - t3
+ 
++                refer_entries = self.prompt_cache["refer_spec"]
++                if aux_only_timbre and len(refer_entries) > 1:
++                    refer_entries = refer_entries[1:]
+                 refer_audio_spec = []
+                 if self.is_v2pro:sv_emb=[]
+-                for spec,audio_tensor in self.prompt_cache["refer_spec"]:
++                for spec,audio_tensor in refer_entries:
+                     spec=spec.to(dtype=self.precision, device=self.configs.device)
+                     refer_audio_spec.append(spec)
+                     if self.is_v2pro:
+@@ -1274,7 +1336,7 @@ class TTS:
+                     if parallel_infer:
+                         print(f"{i18n('并行合成中')}...")
+                         audio_fragments = self.using_vocoder_synthesis_batched_infer(
+-                            idx_list, pred_semantic_list, batch_phones, speed=speed_factor, sample_steps=sample_steps
++                            idx_list, pred_semantic_list, batch_phones, speed=speed_factor, sample_steps=sample_steps, prompt_source=timbre_prompt
+                         )
+                         batch_audio_fragment.extend(audio_fragments)
+                     else:
+@@ -1284,7 +1346,7 @@ class TTS:
+                                 pred_semantic_list[i][-idx:].unsqueeze(0).unsqueeze(0)
+                             )  # .unsqueeze(0)#mq要多unsqueeze一次
+                             audio_fragment = self.using_vocoder_synthesis(
+-                                _pred_semantic, phones, speed=speed_factor, sample_steps=sample_steps
++                                _pred_semantic, phones, speed=speed_factor, sample_steps=sample_steps, prompt_source=timbre_prompt
+                             )
+                             batch_audio_fragment.append(audio_fragment)
+ 
+@@ -1403,18 +1465,19 @@ class TTS:
+         return sr, audio
+ 
+     def using_vocoder_synthesis(
+-        self, semantic_tokens: torch.Tensor, phones: torch.Tensor, speed: float = 1.0, sample_steps: int = 32
++        self, semantic_tokens: torch.Tensor, phones: torch.Tensor, speed: float = 1.0, sample_steps: int = 32, prompt_source: dict = None
+     ):
+-        prompt_semantic_tokens = self.prompt_cache["prompt_semantic"].unsqueeze(0).unsqueeze(0).to(self.configs.device)
+-        prompt_phones = torch.LongTensor(self.prompt_cache["phones"]).unsqueeze(0).to(self.configs.device)
+-        raw_entry = self.prompt_cache["refer_spec"][0]
++        src_cache = prompt_source if prompt_source is not None else self.prompt_cache
++        prompt_semantic_tokens = src_cache["prompt_semantic"].unsqueeze(0).unsqueeze(0).to(self.configs.device)
++        prompt_phones = torch.LongTensor(src_cache["phones"]).unsqueeze(0).to(self.configs.device)
++        raw_entry = src_cache["refer_spec"][0]
+         if isinstance(raw_entry, tuple):
+             raw_entry = raw_entry[0]
+         refer_audio_spec = raw_entry.to(dtype=self.precision,device=self.configs.device)
+ 
+         fea_ref, ge = self.vits_model.decode_encp(prompt_semantic_tokens, prompt_phones, refer_audio_spec)
+-        ref_audio: torch.Tensor = self.prompt_cache["raw_audio"]
+-        ref_sr = self.prompt_cache["raw_sr"]
++        ref_audio: torch.Tensor = src_cache["raw_audio"]
++        ref_sr = src_cache["raw_sr"]
+         ref_audio = ref_audio.to(self.configs.device).float()
+         if ref_audio.shape[0] == 2:
+             ref_audio = ref_audio.mean(0).unsqueeze(0)
+@@ -1474,17 +1537,19 @@ class TTS:
+         batch_phones: List[torch.Tensor],
+         speed: float = 1.0,
+         sample_steps: int = 32,
++        prompt_source: dict = None,
+     ) -> List[torch.Tensor]:
+-        prompt_semantic_tokens = self.prompt_cache["prompt_semantic"].unsqueeze(0).unsqueeze(0).to(self.configs.device)
+-        prompt_phones = torch.LongTensor(self.prompt_cache["phones"]).unsqueeze(0).to(self.configs.device)
+-        raw_entry = self.prompt_cache["refer_spec"][0]
++        src_cache = prompt_source if prompt_source is not None else self.prompt_cache
++        prompt_semantic_tokens = src_cache["prompt_semantic"].unsqueeze(0).unsqueeze(0).to(self.configs.device)
++        prompt_phones = torch.LongTensor(src_cache["phones"]).unsqueeze(0).to(self.configs.device)
++        raw_entry = src_cache["refer_spec"][0]
+         if isinstance(raw_entry, tuple):
+             raw_entry = raw_entry[0]
+         refer_audio_spec = raw_entry.to(dtype=self.precision,device=self.configs.device)
+ 
+         fea_ref, ge = self.vits_model.decode_encp(prompt_semantic_tokens, prompt_phones, refer_audio_spec)
+-        ref_audio: torch.Tensor = self.prompt_cache["raw_audio"]
+-        ref_sr = self.prompt_cache["raw_sr"]
++        ref_audio: torch.Tensor = src_cache["raw_audio"]
++        ref_sr = src_cache["raw_sr"]
+         ref_audio = ref_audio.to(self.configs.device).float()
+         if ref_audio.shape[0] == 2:
+             ref_audio = ref_audio.mean(0).unsqueeze(0)
+diff --git a/GPT_SoVITS/prepare_datasets/2-get-sv.py b/GPT_SoVITS/prepare_datasets/2-get-sv.py
+index 8980833..22d7dd5 100644
+--- a/GPT_SoVITS/prepare_datasets/2-get-sv.py
++++ b/GPT_SoVITS/prepare_datasets/2-get-sv.py
+@@ -58,7 +58,7 @@ else:
+ 
+ class SV:
+     def __init__(self,device,is_half):
+-        pretrained_state = torch.load(sv_path, map_location='cpu')
++        pretrained_state = torch.load(sv_path, map_location='cpu', weights_only=False)
+         embedding_model = ERes2NetV2(baseWidth=24,scale=4,expansion=4)
+         embedding_model.load_state_dict(pretrained_state)
+         embedding_model.eval()
+diff --git a/GPT_SoVITS/s2_train.py b/GPT_SoVITS/s2_train.py
+index 0a04604..4359411 100644
+--- a/GPT_SoVITS/s2_train.py
++++ b/GPT_SoVITS/s2_train.py
+@@ -97,15 +97,16 @@ def run(rank, n_gpus, hps):
+         shuffle=True,
+     )
+     collate_fn = TextAudioSpeakerCollate(version=hps.model.version)
++    s2_workers = int(os.environ.get("S2_NUM_WORKERS", "5"))
+     train_loader = DataLoader(
+         train_dataset,
+-        num_workers=5,
++        num_workers=s2_workers,
+         shuffle=False,
+         pin_memory=True,
+         collate_fn=collate_fn,
+         batch_sampler=train_sampler,
+-        persistent_workers=True,
+-        prefetch_factor=4,
++        persistent_workers=(s2_workers > 0),
++        prefetch_factor=(4 if s2_workers > 0 else None),
+     )
+     # if rank == 0:
+     #     eval_dataset = TextAudioSpeakerLoader(hps.data.validation_files, hps.data, val=True)
+diff --git a/GPT_SoVITS/s2_train_v3_lora.py b/GPT_SoVITS/s2_train_v3_lora.py
+index ba9e4ed..5f2231c 100644
+--- a/GPT_SoVITS/s2_train_v3_lora.py
++++ b/GPT_SoVITS/s2_train_v3_lora.py
+@@ -120,7 +120,7 @@ def run(rank, n_gpus, hps):
+     collate_fn = TextAudioSpeakerCollate()
+     train_loader = DataLoader(
+         train_dataset,
+-        num_workers=6,
++        num_workers=int(os.environ.get("S2_NUM_WORKERS", "6")),
+         shuffle=False,
+         pin_memory=True,
+         collate_fn=collate_fn,
+diff --git a/GPT_SoVITS/text/chinese.py b/GPT_SoVITS/text/chinese.py
+index ce44215..e31daa5 100644
+--- a/GPT_SoVITS/text/chinese.py
++++ b/GPT_SoVITS/text/chinese.py
+@@ -16,11 +16,15 @@ pinyin_to_symbol_map = {
+     for line in open(os.path.join(current_file_path, "opencpop-strict.txt")).readlines()
+ }
+ 
+-import jieba_fast
++try:
++    import jieba_fast as jieba
++    import jieba_fast.posseg as psg
++except ImportError:
++    import jieba
++    import jieba.posseg as psg
+ import logging
+ 
+-jieba_fast.setLogLevel(logging.CRITICAL)
+-import jieba_fast.posseg as psg
++jieba.setLogLevel(logging.CRITICAL)
+ 
+ 
+ rep_map = {
+diff --git a/GPT_SoVITS/text/chinese2.py b/GPT_SoVITS/text/chinese2.py
+index 612aa3a..7ae43d9 100644
+--- a/GPT_SoVITS/text/chinese2.py
++++ b/GPT_SoVITS/text/chinese2.py
+@@ -17,15 +17,19 @@ pinyin_to_symbol_map = {
+     for line in open(os.path.join(current_file_path, "opencpop-strict.txt")).readlines()
+ }
+ 
+-import jieba_fast
++try:
++    import jieba_fast as jieba
++    import jieba_fast.posseg as psg
++except ImportError:
++    import jieba
++    import jieba.posseg as psg
+ import logging
+ 
+-jieba_fast.setLogLevel(logging.CRITICAL)
+-import jieba_fast.posseg as psg
++jieba.setLogLevel(logging.CRITICAL)
+ 
+ # is_g2pw_str = os.environ.get("is_g2pw", "True")##默认开启
+ # is_g2pw = False#True if is_g2pw_str.lower() == 'true' else False
+-is_g2pw = True  # True if is_g2pw_str.lower() == 'true' else False
++is_g2pw = os.environ.get("GPT_SOVITS_USE_G2PW", "1") != "0"
+ if is_g2pw:
+     # print("当前使用g2pw进行拼音推理")
+     from text.g2pw import G2PWPinyin, correct_pronunciation
+diff --git a/GPT_SoVITS/text/tone_sandhi.py b/GPT_SoVITS/text/tone_sandhi.py
+index e9a279c..4f2cfb7 100644
+--- a/GPT_SoVITS/text/tone_sandhi.py
++++ b/GPT_SoVITS/text/tone_sandhi.py
+@@ -14,7 +14,10 @@
+ from typing import List
+ from typing import Tuple
+ 
+-import jieba_fast as jieba
++try:
++    import jieba_fast as jieba
++except ImportError:
++    import jieba
+ from pypinyin import lazy_pinyin
+ from pypinyin import Style
+ 
+diff --git a/api_v2.py b/api_v2.py
+index 8708207..0b5ab65 100644
+--- a/api_v2.py
++++ b/api_v2.py
+@@ -170,6 +170,10 @@ class TTS_Request(BaseModel):
+     repetition_penalty: float = 1.35
+     sample_steps: int = 32
+     super_sampling: bool = False
++    aux_only_timbre: bool = False
++    timbre_ref_audio_path: str = None
++    timbre_prompt_text: str = ""
++    timbre_prompt_lang: str = None
+ 
+ 
+ ### modify from https://github.com/RVC-Boss/GPT-SoVITS/pull/894/files
+@@ -404,6 +408,10 @@ async def tts_get_endpoint(
+     repetition_penalty: float = 1.35,
+     sample_steps: int = 32,
+     super_sampling: bool = False,
++    aux_only_timbre: bool = False,
++    timbre_ref_audio_path: str = None,
++    timbre_prompt_text: str = "",
++    timbre_prompt_lang: str = None,
+ ):
+     req = {
+         "text": text,
+@@ -428,6 +436,10 @@ async def tts_get_endpoint(
+         "repetition_penalty": float(repetition_penalty),
+         "sample_steps": int(sample_steps),
+         "super_sampling": super_sampling,
++        "aux_only_timbre": aux_only_timbre,
++        "timbre_ref_audio_path": timbre_ref_audio_path,
++        "timbre_prompt_text": timbre_prompt_text,
++        "timbre_prompt_lang": timbre_prompt_lang.lower() if timbre_prompt_lang else None,
+     }
+     return await tts_handle(req)
+ 

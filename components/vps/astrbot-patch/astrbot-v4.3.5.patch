@@ -1,0 +1,402 @@
+diff --git a/astrbot/core/message/components.py b/astrbot/core/message/components.py
+index d9ec4b4..68ad9db 100644
+--- a/astrbot/core/message/components.py
++++ b/astrbot/core/message/components.py
+@@ -192,6 +192,9 @@ class Record(BaseMessageComponent):
+             return os.path.abspath(file_path)
+         elif os.path.exists(self.file):
+             return os.path.abspath(self.file)
++        elif self.url and self.url.startswith("http"):
++            file_path = await download_image_by_url(self.url)
++            return os.path.abspath(file_path)
+         else:
+             raise Exception(f"not a valid file: {self.file}")
+ 
+diff --git a/astrbot/core/pipeline/result_decorate/stage.py b/astrbot/core/pipeline/result_decorate/stage.py
+index c1f893b..a10789d 100644
+--- a/astrbot/core/pipeline/result_decorate/stage.py
++++ b/astrbot/core/pipeline/result_decorate/stage.py
+@@ -1,3 +1,4 @@
++import asyncio
+ import re
+ import time
+ import traceback
+@@ -16,6 +17,9 @@ from ..context import PipelineContext
+ from ..stage import Stage, register_stage, registered_stages
+ 
+ 
++TTS_TIMEOUT_SECONDS = 38
++
++
+ @register_stage
+ class ResultDecorateStage(Stage):
+     async def initialize(self, ctx: PipelineContext):
+@@ -190,53 +194,44 @@ class ResultDecorateStage(Stage):
+                         f"会话 {event.unified_msg_origin} 未配置文本转语音模型。"
+                     )
+                 else:
++                    started = time.monotonic()
+                     new_chain = []
+-                    for comp in result.chain:
+-                        if isinstance(comp, Plain) and len(comp.text) > 1:
+-                            try:
+-                                logger.info(f"TTS 请求: {comp.text}")
+-                                audio_path = await tts_provider.get_audio(comp.text)
+-                                logger.info(f"TTS 结果: {audio_path}")
+-                                if not audio_path:
+-                                    logger.error(
+-                                        f"由于 TTS 音频文件未找到，消息段转语音失败: {comp.text}"
+-                                    )
++                    tts_settings = self.ctx.astrbot_config["provider_tts_settings"]
++                    callback_api_base = self.ctx.astrbot_config["callback_api_base"]
++                    try:
++                        async with asyncio.timeout(TTS_TIMEOUT_SECONDS):
++                            for comp in result.chain:
++                                if not isinstance(comp, Plain) or len(comp.text) <= 1:
+                                     new_chain.append(comp)
+                                     continue
+ 
+-                                use_file_service = self.ctx.astrbot_config[
+-                                    "provider_tts_settings"
+-                                ]["use_file_service"]
+-                                callback_api_base = self.ctx.astrbot_config[
+-                                    "callback_api_base"
+-                                ]
+-                                dual_output = self.ctx.astrbot_config[
+-                                    "provider_tts_settings"
+-                                ]["dual_output"]
++                                audio_path = await tts_provider.get_audio(comp.text)
++                                if not audio_path:
++                                    raise RuntimeError("TTS provider returned no audio")
+ 
+                                 url = None
+-                                if use_file_service and callback_api_base:
+-                                    token = await file_token_service.register_file(
+-                                        audio_path
+-                                    )
++                                if tts_settings["use_file_service"] and callback_api_base:
++                                    token = await file_token_service.register_file(audio_path)
+                                     url = f"{callback_api_base}/api/file/{token}"
+-                                    logger.debug(f"已注册：{url}")
+ 
+                                 new_chain.append(
+-                                    Record(
+-                                        file=url or audio_path,
+-                                        url=url or audio_path,
+-                                    )
++                                    Record(file=url or audio_path, url=url or audio_path)
+                                 )
+-                                if dual_output:
++                                if tts_settings["dual_output"]:
+                                     new_chain.append(comp)
+-                            except Exception:
+-                                logger.error(traceback.format_exc())
+-                                logger.error("TTS 失败，使用文本发送。")
+-                                new_chain.append(comp)
+-                        else:
+-                            new_chain.append(comp)
+-                    result.chain = new_chain
++                    except Exception as exc:
++                        # The send stage has not run. Keep the entire original reply.
++                        logger.warning(
++                            "qqbot_tts result=text_fallback duration_ms=%d error_type=%s",
++                            int((time.monotonic() - started) * 1000),
++                            type(exc).__name__,
++                        )
++                    else:
++                        result.chain = new_chain
++                        logger.info(
++                            "qqbot_tts result=ok duration_ms=%d",
++                            int((time.monotonic() - started) * 1000),
++                        )
+ 
+             # 文本转图片
+             elif (
+diff --git a/astrbot/core/platform/sources/aiocqhttp/aiocqhttp_platform_adapter.py b/astrbot/core/platform/sources/aiocqhttp/aiocqhttp_platform_adapter.py
+index d1992b6..695c245 100644
+--- a/astrbot/core/platform/sources/aiocqhttp/aiocqhttp_platform_adapter.py
++++ b/astrbot/core/platform/sources/aiocqhttp/aiocqhttp_platform_adapter.py
+@@ -1,3 +1,4 @@
++import os
+ import time
+ import asyncio
+ import logging
+@@ -347,6 +348,26 @@ class AiocqhttpAdapter(Platform):
+                         logger.error(f"获取 @ 用户信息失败: {e}，此消息段将被忽略。")
+                     except BaseException as e:
+                         logger.error(f"获取 @ 用户信息失败: {e}，此消息段将被忽略。")
++            elif t == "record":
++                for m in m_group:
++                    data = dict(m["data"])
++                    fval = str(data.get("file") or "")
++                    uval = str(data.get("url") or "")
++                    if not (fval.startswith(("http://", "https://", "base64://")) or (fval and os.path.exists(fval))):
++                        if uval.startswith(("http://", "https://")):
++                            data["file"] = uval
++                        elif fval:
++                            try:
++                                ret = await self.bot.call_action(action="get_record", file=fval, out_format="wav")
++                                if isinstance(ret, dict):
++                                    if ret.get("base64"):
++                                        data["file"] = f"base64://{ret['base64']}"
++                                    elif ret.get("url") and str(ret["url"]).startswith(("http://", "https://")):
++                                        data["file"] = ret["url"]
++                            except Exception as e:
++                                logger.warning(f"aiocqhttp get_record fallback failed: {e}")
++                    a = ComponentTypes[t](**data)  # noqa: F405
++                    abm.message.append(a)
+             else:
+                 for m in m_group:
+                     a = ComponentTypes[t](**m["data"])  # noqa: F405
+diff --git a/astrbot/core/platform/sources/telegram/tg_event.py b/astrbot/core/platform/sources/telegram/tg_event.py
+index 2da7aaf..ccf8309 100644
+--- a/astrbot/core/platform/sources/telegram/tg_event.py
++++ b/astrbot/core/platform/sources/telegram/tg_event.py
+@@ -19,6 +19,26 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+ from telegram import ReactionTypeEmoji, ReactionTypeCustomEmoji
+ 
+ 
++
++async def _ensure_telegram_opus(path: str):
++    if path.lower().endswith((".ogg", ".oga", ".opus")):
++        return path, False
++    out_path = path + ".tg.ogg"
++    proc = await asyncio.create_subprocess_exec(
++        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
++        "-i", path,
++        "-af", "areverse,silenceremove=start_periods=1:start_threshold=-55dB,areverse,apad=pad_dur=0.12",
++        "-c:a", "libopus", "-b:a", "64k", "-vbr", "on", "-ar", "48000", "-ac", "1",
++        out_path,
++        stdout=asyncio.subprocess.DEVNULL,
++        stderr=asyncio.subprocess.PIPE,
++    )
++    _, _ = await proc.communicate()
++    if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
++        return out_path, True
++    return path, False
++
++
+ class TelegramPlatformEvent(AstrMessageEvent):
+     # Telegram 的最大消息长度限制
+     MAX_MESSAGE_LENGTH = 4096
+@@ -127,7 +147,12 @@ class TelegramPlatformEvent(AstrMessageEvent):
+                 await client.send_document(document=i.file, filename=i.name, **payload)
+             elif isinstance(i, Record):
+                 path = await i.convert_to_file_path()
+-                await client.send_voice(voice=path, **payload)
++                voice_path, is_tmp = await _ensure_telegram_opus(path)
++                try:
++                    await client.send_voice(voice=voice_path, **payload)
++                finally:
++                    if is_tmp and os.path.exists(voice_path):
++                        os.remove(voice_path)
+ 
+     async def send(self, message: MessageChain):
+         if self.get_message_type() == MessageType.GROUP_MESSAGE:
+@@ -221,7 +246,12 @@ class TelegramPlatformEvent(AstrMessageEvent):
+                         continue
+                     elif isinstance(i, Record):
+                         path = await i.convert_to_file_path()
+-                        await self.client.send_voice(voice=path, **payload)
++                        voice_path, is_tmp = await _ensure_telegram_opus(path)
++                        try:
++                            await self.client.send_voice(voice=voice_path, **payload)
++                        finally:
++                            if is_tmp and os.path.exists(voice_path):
++                                os.remove(voice_path)
+                         continue
+                     else:
+                         logger.warning(f"不支持的消息类型: {type(i)}")
+diff --git a/astrbot/core/provider/sources/edge_tts_source.py b/astrbot/core/provider/sources/edge_tts_source.py
+index 44c2d17..663a30e 100644
+--- a/astrbot/core/provider/sources/edge_tts_source.py
++++ b/astrbot/core/provider/sources/edge_tts_source.py
+@@ -1,12 +1,12 @@
+-import uuid
++import asyncio
+ import os
++import uuid
++from contextlib import suppress
++
+ import edge_tts
+-import subprocess
+-import asyncio
+ from ..provider import TTSProvider
+ from ..entities import ProviderType
+ from ..register import register_provider_adapter
+-from astrbot.core import logger
+ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+ 
+ """
+@@ -14,7 +14,7 @@ edge_tts 方式，能够免费、快速生成语音，使用需要先安装edge-
+ ```
+ pip install edge_tts
+ ```
+-Windows 如果提示找不到指定文件，以管理员身份运行命令行窗口，然后再次运行 AstrBot
++本部署使用 PATH 中的 ffmpeg 生成 QQ 语音链路所需的 WAV。
+ """
+ 
+ 
+@@ -54,69 +54,48 @@ class ProviderEdgeTTS(TTSProvider):
+         if self.pitch:
+             kwargs["pitch"] = self.pitch
+ 
++        completed = False
+         try:
+             communicate = edge_tts.Communicate(proxy=self.proxy, **kwargs)
+             await communicate.save(mp3_path)
+-
+-            try:
+-                from pyffmpeg import FFmpeg
+-
+-                ff = FFmpeg()
+-                ff.convert(input=mp3_path, output=wav_path)
+-            except Exception as e:
+-                logger.debug(f"pyffmpeg 转换失败: {e}, 尝试使用 ffmpeg 命令行进行转换")
+-                # use ffmpeg command line
+-
+-                # 使用ffmpeg将MP3转换为标准WAV格式
+-                p = await asyncio.create_subprocess_exec(
+-                    "ffmpeg",
+-                    "-y",  # 覆盖输出文件
+-                    "-i",
+-                    mp3_path,  # 输入文件
+-                    "-acodec",
+-                    "pcm_s16le",  # 16位PCM编码
+-                    "-ar",
+-                    "24000",  # 采样率24kHz (适合微信语音)
+-                    "-ac",
+-                    "1",  # 单声道
+-                    "-af",
+-                    "apad=pad_dur=2",  # 确保输出时长准确
+-                    "-fflags",
+-                    "+genpts",  # 强制生成时间戳
+-                    "-hide_banner",  # 隐藏版本信息
+-                    wav_path,  # 输出文件
+-                    stdout=subprocess.PIPE,
+-                    stderr=subprocess.PIPE,
+-                )
+-                # 等待进程完成并获取输出
+-                stdout, stderr = await p.communicate()
+-                logger.info(f"[EdgeTTS] FFmpeg 标准输出: {stdout.decode().strip()}")
+-                logger.debug(f"FFmpeg错误输出: {stderr.decode().strip()}")
+-                logger.info(f"[EdgeTTS] 返回值(0代表成功): {p.returncode}")
+-
+-            os.remove(mp3_path)
+-            if os.path.exists(wav_path) and os.path.getsize(wav_path) > 0:
+-                return wav_path
+-            else:
+-                logger.error("生成的WAV文件不存在或为空")
+-                raise RuntimeError("生成的WAV文件不存在或为空")
+-
+-        except subprocess.CalledProcessError as e:
+-            logger.error(
+-                f"FFmpeg 转换失败: {e.stderr.decode() if e.stderr else str(e)}"
++            proc = await asyncio.create_subprocess_exec(
++                "ffmpeg",
++                "-nostdin",
++                "-y",
++                "-hide_banner",
++                "-loglevel",
++                "error",
++                "-i",
++                mp3_path,
++                "-acodec",
++                "pcm_s16le",
++                "-ar",
++                "24000",
++                "-ac",
++                "1",
++                "-af",
++                "apad=pad_dur=2",
++                "-fflags",
++                "+genpts",
++                wav_path,
++                stdout=asyncio.subprocess.DEVNULL,
++                stderr=asyncio.subprocess.DEVNULL,
+             )
+             try:
+-                if os.path.exists(mp3_path):
+-                    os.remove(mp3_path)
+-            except Exception:
+-                pass
+-            raise RuntimeError(f"FFmpeg 转换失败: {str(e)}")
++                returncode = await proc.wait()
++            finally:
++                if proc.returncode is None:
++                    with suppress(ProcessLookupError):
++                        proc.kill()
++                    await proc.wait()
+ 
+-        except Exception as e:
+-            logger.error(f"音频生成失败: {str(e)}")
+-            try:
+-                if os.path.exists(mp3_path):
+-                    os.remove(mp3_path)
+-            except Exception:
+-                pass
+-            raise RuntimeError(f"音频生成失败: {str(e)}")
++            if returncode != 0 or not os.path.exists(wav_path) or os.path.getsize(wav_path) == 0:
++                raise RuntimeError("FFmpeg 未生成可用 WAV 音频")
++            completed = True
++            return wav_path
++        finally:
++            with suppress(OSError):
++                os.remove(mp3_path)
++            if not completed:
++                with suppress(OSError):
++                    os.remove(wav_path)
+diff --git a/astrbot/core/provider/sources/openai_source.py b/astrbot/core/provider/sources/openai_source.py
+index 81342ad..4b16b61 100644
+--- a/astrbot/core/provider/sources/openai_source.py
++++ b/astrbot/core/provider/sources/openai_source.py
+@@ -58,6 +58,7 @@ class ProviderOpenAIOfficial(Provider):
+                 api_key=self.chosen_api_key,
+                 base_url=provider_config.get("api_base", None),
+                 timeout=self.timeout,
++                max_retries=0,
+             )
+ 
+         self.default_params = inspect.signature(
+diff --git a/astrbot/core/provider/sources/whisper_api_source.py b/astrbot/core/provider/sources/whisper_api_source.py
+index dfe2869..8038be8 100644
+--- a/astrbot/core/provider/sources/whisper_api_source.py
++++ b/astrbot/core/provider/sources/whisper_api_source.py
+@@ -28,6 +28,7 @@ class ProviderOpenAIWhisperAPI(STTProvider):
+             api_key=self.chosen_api_key,
+             base_url=provider_config.get("api_base", None),
+             timeout=provider_config.get("timeout", NOT_GIVEN),
++            max_retries=0,
+         )
+ 
+         self.set_model(provider_config.get("model", None))
+@@ -59,17 +60,17 @@ class ProviderOpenAIWhisperAPI(STTProvider):
+         if not os.path.exists(audio_url):
+             raise FileNotFoundError(f"文件不存在: {audio_url}")
+ 
+-        if audio_url.endswith(".amr") or audio_url.endswith(".silk") or is_tencent:
+-            is_silk = await self._is_silk_file(audio_url)
+-            if is_silk:
+-                logger.info("Converting silk file to wav ...")
+-                temp_dir = os.path.join(get_astrbot_data_path(), "temp")
+-                output_path = os.path.join(temp_dir, str(uuid.uuid4()) + ".wav")
+-                await tencent_silk_to_wav(audio_url, output_path)
+-                audio_url = output_path
++        is_silk = await self._is_silk_file(audio_url)
++        if is_silk:
++            logger.info("Converting silk file to wav ...")
++            temp_dir = os.path.join(get_astrbot_data_path(), "temp")
++            output_path = os.path.join(temp_dir, str(uuid.uuid4()) + ".wav")
++            await tencent_silk_to_wav(audio_url, output_path)
++            audio_url = output_path
+ 
+-        result = await self.client.audio.transcriptions.create(
+-            model=self.model_name,
+-            file=open(audio_url, "rb"),
+-        )
++        with open(audio_url, "rb") as audio_file:
++            result = await self.client.audio.transcriptions.create(
++                model=self.model_name,
++                file=audio_file,
++            )
+         return result.text
